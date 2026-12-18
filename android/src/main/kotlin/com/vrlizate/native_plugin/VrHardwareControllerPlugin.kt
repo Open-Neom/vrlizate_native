@@ -231,6 +231,9 @@ class VrHardwareControllerPlugin(
     private var leftSplitDeviceId: Int? = null
     private var rightSplitDeviceId: Int? = null
     private var singleControllerDeviceId: Int? = null
+    private var leftVibratorDeviceId: Int? = null
+    private var rightVibratorDeviceId: Int? = null
+    private var singleVibratorDeviceId: Int? = null
 
     private val pointer = VrParkPointer(activity, ::mouseMotion, ::mouseButton, ::neutralize)
 
@@ -785,6 +788,9 @@ class VrHardwareControllerPlugin(
         var bestLeftImu: InputDevice? = null
         var bestRightImu: InputDevice? = null
         var bestSingleImu: InputDevice? = null
+        var bestLeftVib: InputDevice? = null
+        var bestRightVib: InputDevice? = null
+        var bestSingleVib: InputDevice? = null
 
         for (id in ids) {
             val dev = InputDevice.getDevice(id) ?: continue
@@ -796,15 +802,23 @@ class VrHardwareControllerPlugin(
                 vendorId = dev.vendorId,
                 productId = dev.productId,
             )
-            // On Android 12–17 (hid-nintendo), Joy-Con / LinYuvo KS31 expose their
+            // On Android 12–17 (hid-nintendo), split controllers expose their
             // 6-axis Gyro + Accelerometer on a separate SENSOR-only sibling InputDevice
-            // (e.g. "Nintendo Switch Right Joy-Con IMU") with no GAMEPAD/JOYSTICK class.
+            // with no GAMEPAD/JOYSTICK class.
             if (hasDeviceGyroscope(dev)) {
                 val isDedicatedImu = VrSplitControllerMatcher.isImuCompanionDevice(dev.name)
                 when (hand) {
                     "left" -> if (bestLeftImu == null || isDedicatedImu) bestLeftImu = dev
                     "right" -> if (bestRightImu == null || isDedicatedImu) bestRightImu = dev
                     else -> if (bestSingleImu == null || isDedicatedImu) bestSingleImu = dev
+                }
+            }
+            // Similarly scan sibling InputDevices for FF_RUMBLE / VibratorManager actuators.
+            if (hasDeviceVibrator(dev)) {
+                when (hand) {
+                    "left" -> if (bestLeftVib == null) bestLeftVib = dev
+                    "right" -> if (bestRightVib == null) bestRightVib = dev
+                    else -> if (bestSingleVib == null) bestSingleVib = dev
                 }
             }
 
@@ -828,6 +842,9 @@ class VrHardwareControllerPlugin(
         leftSplitDeviceId = bestLeft?.id
         rightSplitDeviceId = bestRight?.id
         singleControllerDeviceId = bestDevice?.id
+        leftVibratorDeviceId = bestLeft?.takeIf { hasDeviceVibrator(it) }?.id ?: bestLeftVib?.id
+        rightVibratorDeviceId = bestRight?.takeIf { hasDeviceVibrator(it) }?.id ?: bestRightVib?.id
+        singleVibratorDeviceId = bestDevice?.takeIf { hasDeviceVibrator(it) }?.id ?: bestSingleVib?.id
 
         // Dual-hand split pair (e.g. LinYuvo KS31 / KS42 / KS52 or Joy-Con L + R):
         // fuse both halves into a unified standing VR pair and attach BOTH 6-axis IMUs.
@@ -897,13 +914,14 @@ class VrHardwareControllerPlugin(
                     hasAxis(d, MotionEvent.AXIS_GAS) ||
                     hasAxis(d, MotionEvent.AXIS_BRAKE)
             }
-            val hasVibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                listOfNotNull(bestLeft, bestRight).any { it.vibratorManager.vibratorIds.isNotEmpty() }
-            } else {
-                false
-            }
-            val leftBattery = readBatteryPercent(bestLeft)
-            val rightBattery = readBatteryPercent(bestRight)
+            val hasVibrator = leftVibratorDeviceId != null || rightVibratorDeviceId != null
+            val leftBattery = readBatteryPercent(bestLeft) ?: readBatteryPercent(bestLeftImu)
+            val rightBattery = readBatteryPercent(bestRight) ?: readBatteryPercent(bestRightImu)
+            Log.i(
+                TAG,
+                "Split pair haptics/battery: leftVib=$leftVibratorDeviceId rightVib=$rightVibratorDeviceId " +
+                    "leftBat=$leftBattery% rightBat=$rightBattery%",
+            )
 
             emitOnMain(
                 hashMapOf<String, Any?>(
@@ -974,11 +992,7 @@ class VrHardwareControllerPlugin(
             (src and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE &&
             !hasLeft && !hasRight &&
             !VrParkInput.isRemote(bestDevice)
-        val hasVibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            bestDevice.vibratorManager.vibratorIds.isNotEmpty()
-        } else {
-            false
-        }
+        val hasVibrator = singleVibratorDeviceId != null || hasDeviceVibrator(bestDevice)
         val verifiedId = VrSplitControllerMatcher.matchVerifiedProfileId(
             name = bestDevice.name,
             vendorId = bestDevice.vendorId,
@@ -1014,13 +1028,30 @@ class VrHardwareControllerPlugin(
         )
     }
 
+    private fun hasDeviceVibrator(device: InputDevice): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vmgr = device.vibratorManager
+                if (vmgr.vibratorIds.isNotEmpty()) return true
+                if (vmgr.defaultVibrator.hasVibrator()) return true
+            }
+            @Suppress("DEPRECATION")
+            device.vibrator.hasVibrator()
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     private fun resolveVibrationTargetIds(hand: String): List<Int> {
+        val leftId = leftVibratorDeviceId ?: leftSplitDeviceId
+        val rightId = rightVibratorDeviceId ?: rightSplitDeviceId
+        val singleId = singleVibratorDeviceId ?: singleControllerDeviceId
         return when (hand) {
-            "left" -> listOfNotNull(leftSplitDeviceId ?: singleControllerDeviceId)
-            "right" -> listOfNotNull(rightSplitDeviceId ?: singleControllerDeviceId)
-            else -> listOfNotNull(leftSplitDeviceId, rightSplitDeviceId)
+            "left" -> listOfNotNull(leftId ?: singleId)
+            "right" -> listOfNotNull(rightId ?: singleId)
+            else -> listOfNotNull(leftId, rightId)
                 .distinct()
-                .ifEmpty { listOfNotNull(singleControllerDeviceId) }
+                .ifEmpty { listOfNotNull(singleId) }
         }
     }
 
@@ -1031,26 +1062,46 @@ class VrHardwareControllerPlugin(
         timings: LongArray?,
         amplitudes: IntArray?,
     ): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
         val targetIds = resolveVibrationTargetIds(hand)
         if (targetIds.isEmpty()) return false
-        val effect = try {
-            if (timings != null && timings.isNotEmpty() && amplitudes != null && amplitudes.size == timings.size) {
-                VibrationEffect.createWaveform(timings, amplitudes, -1)
-            } else {
-                VibrationEffect.createOneShot(durationMs.toLong(), amplitude)
-            }
-        } catch (_: Throwable) {
-            return false
-        }
-        val combined = CombinedVibration.createParallel(effect)
         var fired = false
         for (id in targetIds) {
             val dev = InputDevice.getDevice(id) ?: continue
             try {
-                val vmgr = dev.vibratorManager
-                if (vmgr.vibratorIds.isNotEmpty()) {
-                    vmgr.vibrate(combined)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val effect =
+                        if (timings != null && timings.isNotEmpty() && amplitudes != null && amplitudes.size == timings.size) {
+                            VibrationEffect.createWaveform(timings, amplitudes, -1)
+                        } else {
+                            VibrationEffect.createOneShot(durationMs.toLong(), amplitude)
+                        }
+                    val vmgr = dev.vibratorManager
+                    if (vmgr.vibratorIds.isNotEmpty()) {
+                        vmgr.vibrate(CombinedVibration.createParallel(effect))
+                        fired = true
+                        continue
+                    }
+                    if (vmgr.defaultVibrator.hasVibrator()) {
+                        vmgr.defaultVibrator.vibrate(effect)
+                        fired = true
+                        continue
+                    }
+                }
+                @Suppress("DEPRECATION")
+                val legacy = dev.vibrator
+                if (legacy.hasVibrator()) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        val effect =
+                            if (timings != null && timings.isNotEmpty() && amplitudes != null && amplitudes.size == timings.size) {
+                                VibrationEffect.createWaveform(timings, amplitudes, -1)
+                            } else {
+                                VibrationEffect.createOneShot(durationMs.toLong(), amplitude)
+                            }
+                        legacy.vibrate(effect)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        legacy.vibrate(durationMs.toLong())
+                    }
                     fired = true
                 }
             } catch (_: Throwable) {
@@ -1061,11 +1112,15 @@ class VrHardwareControllerPlugin(
     }
 
     private fun cancelControllerVibration(hand: String) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
         for (id in resolveVibrationTargetIds(hand)) {
             val dev = InputDevice.getDevice(id) ?: continue
             try {
-                dev.vibratorManager.cancel()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    dev.vibratorManager.cancel()
+                } else {
+                    @Suppress("DEPRECATION")
+                    dev.vibrator.cancel()
+                }
             } catch (_: Throwable) {
                 // Ignore transient disconnect errors.
             }
