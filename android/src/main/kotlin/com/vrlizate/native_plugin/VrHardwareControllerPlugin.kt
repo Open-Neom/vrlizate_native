@@ -8,8 +8,10 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.hardware.input.InputManager
 import android.os.Build
+import android.os.CombinedVibration
 import android.os.Handler
 import android.os.Looper
+import android.os.VibrationEffect
 import android.util.Log
 import android.view.InputDevice
 import android.view.KeyEvent
@@ -19,6 +21,7 @@ import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
  * Native Android universal bridge for external Bluetooth & USB controllers:
@@ -227,6 +230,7 @@ class VrHardwareControllerPlugin(
 
     private var leftSplitDeviceId: Int? = null
     private var rightSplitDeviceId: Int? = null
+    private var singleControllerDeviceId: Int? = null
 
     private val pointer = VrParkPointer(activity, ::mouseMotion, ::mouseButton, ::neutralize)
 
@@ -321,6 +325,34 @@ class VrHardwareControllerPlugin(
             "scanDevices" -> {
                 scanAndPublishPrimaryDevice()
                 result.success(null)
+            }
+            "vibrate" -> {
+                val hand = (call.argument<String>("hand") ?: "both").lowercase()
+                val durationMs = (call.argument<Number>("durationMs")?.toInt() ?: 24).coerceIn(5, 800)
+                val amplitude = (call.argument<Number>("amplitude")?.toInt() ?: 140).coerceIn(1, 255)
+                val timings = call.argument<List<Number>>("timings")?.map { it.toLong().coerceAtLeast(0L) }?.toLongArray()
+                val amplitudes = call.argument<List<Number>>("amplitudes")?.map { it.toInt().coerceIn(0, 255) }?.toIntArray()
+                val ok = triggerControllerVibration(
+                    hand = hand,
+                    durationMs = durationMs,
+                    amplitude = amplitude,
+                    timings = timings,
+                    amplitudes = amplitudes,
+                )
+                result.success(ok)
+            }
+            "cancelVibration" -> {
+                cancelControllerVibration((call.argument<String>("hand") ?: "both").lowercase())
+                result.success(null)
+            }
+            "getBatteryLevels" -> {
+                result.success(
+                    hashMapOf<String, Any?>(
+                        "left" to readBatteryPercent(leftSplitDeviceId?.let { InputDevice.getDevice(it) }),
+                        "right" to readBatteryPercent(rightSplitDeviceId?.let { InputDevice.getDevice(it) }),
+                        "single" to readBatteryPercent(singleControllerDeviceId?.let { InputDevice.getDevice(it) }),
+                    )
+                )
             }
             else -> result.notImplemented()
         }
@@ -795,6 +827,7 @@ class VrHardwareControllerPlugin(
 
         leftSplitDeviceId = bestLeft?.id
         rightSplitDeviceId = bestRight?.id
+        singleControllerDeviceId = bestDevice?.id
 
         // Dual-hand split pair (e.g. LinYuvo KS31 / KS42 / KS52 or Joy-Con L + R):
         // fuse both halves into a unified standing VR pair and attach BOTH 6-axis IMUs.
@@ -869,6 +902,8 @@ class VrHardwareControllerPlugin(
             } else {
                 false
             }
+            val leftBattery = readBatteryPercent(bestLeft)
+            val rightBattery = readBatteryPercent(bestRight)
 
             emitOnMain(
                 hashMapOf<String, Any?>(
@@ -896,6 +931,8 @@ class VrHardwareControllerPlugin(
                     "hasTouchpad" to false,
                     "isAirMouse" to false,
                     "hasVibrator" to hasVibrator,
+                    "leftBatteryPercent" to leftBattery,
+                    "rightBatteryPercent" to rightBattery,
                 )
             )
             return
@@ -972,8 +1009,80 @@ class VrHardwareControllerPlugin(
                 "hasTouchpad" to hasTouchpad,
                 "isAirMouse" to isAirMouse,
                 "hasVibrator" to hasVibrator,
+                "batteryPercent" to readBatteryPercent(bestDevice),
             )
         )
+    }
+
+    private fun resolveVibrationTargetIds(hand: String): List<Int> {
+        return when (hand) {
+            "left" -> listOfNotNull(leftSplitDeviceId ?: singleControllerDeviceId)
+            "right" -> listOfNotNull(rightSplitDeviceId ?: singleControllerDeviceId)
+            else -> listOfNotNull(leftSplitDeviceId, rightSplitDeviceId)
+                .distinct()
+                .ifEmpty { listOfNotNull(singleControllerDeviceId) }
+        }
+    }
+
+    private fun triggerControllerVibration(
+        hand: String,
+        durationMs: Int,
+        amplitude: Int,
+        timings: LongArray?,
+        amplitudes: IntArray?,
+    ): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
+        val targetIds = resolveVibrationTargetIds(hand)
+        if (targetIds.isEmpty()) return false
+        val effect = try {
+            if (timings != null && timings.isNotEmpty() && amplitudes != null && amplitudes.size == timings.size) {
+                VibrationEffect.createWaveform(timings, amplitudes, -1)
+            } else {
+                VibrationEffect.createOneShot(durationMs.toLong(), amplitude)
+            }
+        } catch (_: Throwable) {
+            return false
+        }
+        val combined = CombinedVibration.createParallel(effect)
+        var fired = false
+        for (id in targetIds) {
+            val dev = InputDevice.getDevice(id) ?: continue
+            try {
+                val vmgr = dev.vibratorManager
+                if (vmgr.vibratorIds.isNotEmpty()) {
+                    vmgr.vibrate(combined)
+                    fired = true
+                }
+            } catch (_: Throwable) {
+                // Non-fatal: some Bluetooth HID clones report a motor but decline waveforms.
+            }
+        }
+        return fired
+    }
+
+    private fun cancelControllerVibration(hand: String) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        for (id in resolveVibrationTargetIds(hand)) {
+            val dev = InputDevice.getDevice(id) ?: continue
+            try {
+                dev.vibratorManager.cancel()
+            } catch (_: Throwable) {
+                // Ignore transient disconnect errors.
+            }
+        }
+    }
+
+    private fun readBatteryPercent(device: InputDevice?): Int? {
+        if (device == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return null
+        return try {
+            val state = device.batteryState
+            if (!state.isPresent) return null
+            val cap = state.capacity
+            if (!cap.isFinite() || cap < 0f) return null
+            (cap * 100f).roundToInt().coerceIn(0, 100)
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     private fun scoreControllerCandidate(device: InputDevice): Int {
