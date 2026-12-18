@@ -334,6 +334,57 @@ class VrHardwareControllerPlugin(
         if (leftImu.deviceId == deviceId) leftImu.detach()
         if (rightImu.deviceId == deviceId) rightImu.detach()
         if (singleImu.deviceId == deviceId) singleImu.detach()
+        if (deviceId == leftSplitDeviceId) {
+            val hadLeft = prevAxisX != 0f || prevAxisY != 0f ||
+                prevHatX != 0f || prevHatY != 0f || prevLTrigger != 0f
+            prevAxisX = 0f
+            prevAxisY = 0f
+            prevHatX = 0f
+            prevHatY = 0f
+            prevLTrigger = 0f
+            if (hadLeft) {
+                emitOnMain(
+                    hashMapOf<String, Any?>(
+                        "type" to "motion",
+                        "deviceId" to deviceId,
+                        "hand" to "left",
+                        "axisX" to 0.0,
+                        "axisY" to 0.0,
+                        "rightX" to 0.0,
+                        "rightY" to 0.0,
+                        "hasRightStick" to false,
+                        "hatX" to 0.0,
+                        "hatY" to 0.0,
+                        "lTrigger" to 0.0,
+                        "rTrigger" to 0.0,
+                    )
+                )
+            }
+        }
+        if (deviceId == rightSplitDeviceId) {
+            val hadRight = prevRightX != 0f || prevRightY != 0f || prevRTrigger != 0f
+            prevRightX = 0f
+            prevRightY = 0f
+            prevRTrigger = 0f
+            if (hadRight) {
+                emitOnMain(
+                    hashMapOf<String, Any?>(
+                        "type" to "motion",
+                        "deviceId" to deviceId,
+                        "hand" to "right",
+                        "axisX" to 0.0,
+                        "axisY" to 0.0,
+                        "rightX" to 0.0,
+                        "rightY" to 0.0,
+                        "hasRightStick" to true,
+                        "hatX" to 0.0,
+                        "hatY" to 0.0,
+                        "lTrigger" to 0.0,
+                        "rTrigger" to 0.0,
+                    )
+                )
+            }
+        }
         scanAndPublishPrimaryDevice()
     }
 
@@ -376,10 +427,18 @@ class VrHardwareControllerPlugin(
                 readTrigger(event, MotionEvent.AXIS_GAS),
             )
 
-            // Split dual-hand Left controller (e.g. LinYuvo KS31/KS42/KS52 L or Joy-Con L):
-            // updates only walk stick + D-pad + L trigger, preserving the Right hand's state.
+            // Split dual-hand Left controller (e.g. LinYuvo KS31-04 L):
+            // sends ONLY left-hand axes (never cross-packing Right stick values),
+            // and always emits exact return-to-zero packets so sticks never stick.
             if (splitHand == "left") {
+                val returnedToZero =
+                    (x == 0f && prevAxisX != 0f) ||
+                    (y == 0f && prevAxisY != 0f) ||
+                    (hx == 0f && prevHatX != 0f) ||
+                    (hy == 0f && prevHatY != 0f) ||
+                    (lt == 0f && prevLTrigger != 0f)
                 val changed =
+                    returnedToZero ||
                     abs(x - prevAxisX) > 0.005f ||
                     abs(y - prevAxisY) > 0.005f ||
                     abs(hx - prevHatX) > 0.005f ||
@@ -404,25 +463,46 @@ class VrHardwareControllerPlugin(
                         "hand" to "left",
                         "axisX" to x.toDouble(),
                         "axisY" to y.toDouble(),
-                        "rightX" to prevRightX.toDouble(),
-                        "rightY" to prevRightY.toDouble(),
-                        "hasRightStick" to (rightSplitDeviceId != null),
+                        "rightX" to 0.0,
+                        "rightY" to 0.0,
+                        "hasRightStick" to false,
                         "hatX" to hx.toDouble(),
                         "hatY" to hy.toDouble(),
                         "lTrigger" to lt.toDouble(),
-                        "rTrigger" to prevRTrigger.toDouble(),
+                        "rTrigger" to 0.0,
                     )
                 )
                 return true
             }
 
-            // Split dual-hand Right controller (e.g. LinYuvo KS31/KS42/KS52 R or Joy-Con R):
-            // routes its thumbstick into rightX/rightY (360° look) without clearing walk state.
+            // Split dual-hand Right controller (e.g. LinYuvo KS31-04 R):
+            // picks its physical thumbstick axis deterministically and sends ONLY
+            // right-hand axes (never packing Left's prevAxisX/Y, which previously
+            // caused releasing Right while holding Left to spin forever!).
             if (splitHand == "right") {
-                val rx = if (abs(secondX) >= abs(x)) secondX else x
-                val ry = if (abs(secondY) >= abs(y)) secondY else y
+                val rightUsesZ = device != null &&
+                    hasAxis(device, MotionEvent.AXIS_Z) &&
+                    hasAxis(device, MotionEvent.AXIS_RZ)
+                val rightUsesR = device != null &&
+                    hasAxis(device, MotionEvent.AXIS_RX) &&
+                    hasAxis(device, MotionEvent.AXIS_RY)
+                val rx = when {
+                    rightUsesZ -> zAxis
+                    rightUsesR -> rxAxis
+                    else -> x
+                }
+                val ry = when {
+                    rightUsesZ -> rzAxis
+                    rightUsesR -> ryAxis
+                    else -> y
+                }
                 val effRt = maxOf(rt, lt)
+                val returnedToZero =
+                    (rx == 0f && prevRightX != 0f) ||
+                    (ry == 0f && prevRightY != 0f) ||
+                    (effRt == 0f && prevRTrigger != 0f)
                 val changed =
+                    returnedToZero ||
                     abs(rx - prevRightX) > 0.005f ||
                     abs(ry - prevRightY) > 0.005f ||
                     abs(effRt - prevRTrigger) > 0.01f
@@ -441,14 +521,14 @@ class VrHardwareControllerPlugin(
                         "vendorId" to device?.vendorId,
                         "productId" to device?.productId,
                         "hand" to "right",
-                        "axisX" to prevAxisX.toDouble(),
-                        "axisY" to prevAxisY.toDouble(),
+                        "axisX" to 0.0,
+                        "axisY" to 0.0,
                         "rightX" to rx.toDouble(),
                         "rightY" to ry.toDouble(),
                         "hasRightStick" to true,
-                        "hatX" to prevHatX.toDouble(),
-                        "hatY" to prevHatY.toDouble(),
-                        "lTrigger" to prevLTrigger.toDouble(),
+                        "hatX" to 0.0,
+                        "hatY" to 0.0,
+                        "lTrigger" to 0.0,
                         "rTrigger" to effRt.toDouble(),
                     )
                 )
@@ -465,7 +545,17 @@ class VrHardwareControllerPlugin(
             val rightY = if (mini) 0f else secondY
             val hasRightStick = device != null && hasRightStickAxes(device)
 
+            val returnedToZero =
+                (ax == 0f && prevAxisX != 0f) ||
+                (ay == 0f && prevAxisY != 0f) ||
+                (rightX == 0f && prevRightX != 0f) ||
+                (rightY == 0f && prevRightY != 0f) ||
+                (hx == 0f && prevHatX != 0f) ||
+                (hy == 0f && prevHatY != 0f) ||
+                (lt == 0f && prevLTrigger != 0f) ||
+                (rt == 0f && prevRTrigger != 0f)
             val changed =
+                returnedToZero ||
                 abs(ax - prevAxisX) > 0.005f ||
                 abs(ay - prevAxisY) > 0.005f ||
                 abs(rightX - prevRightX) > 0.005f ||
@@ -953,7 +1043,8 @@ class VrHardwareControllerPlugin(
 
     private fun readAxis(event: MotionEvent, device: InputDevice?, axis: Int): Float {
         val raw = event.getAxisValue(axis)
-        val flat = device?.getMotionRange(axis, event.source)?.flat ?: 0.05f
+        val deviceFlat = device?.getMotionRange(axis, event.source)?.flat ?: 0.05f
+        val flat = maxOf(deviceFlat, 0.06f)
         return if (abs(raw) > flat) raw.coerceIn(-1f, 1f) else 0f
     }
 
