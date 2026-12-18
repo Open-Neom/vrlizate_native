@@ -75,6 +75,8 @@ class VrHardwareControllerPlugin(
         private var lastAy: Float = 0f
         private var lastAz: Float = 0f
         private var hasAccelSample: Boolean = false
+        private var isNintendoHidFrame: Boolean = false
+        private var loggedFirstSample: Boolean = false
 
         fun attach(device: InputDevice) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
@@ -87,6 +89,11 @@ class VrHardwareControllerPlugin(
                 lastGyroTimestampNs = 0L
                 lastGyroEmitNs = 0L
                 hasAccelSample = false
+                loggedFirstSample = false
+                isNintendoHidFrame = VrHidNintendoImuNormalizer.isNintendoHidImu(
+                    vendorId = device.vendorId,
+                    name = device.name,
+                )
                 if (mgr.registerListener(this, gyro, SensorManager.SENSOR_DELAY_GAME)) {
                     var accelAttached = false
                     if (accel != null) {
@@ -105,7 +112,8 @@ class VrHardwareControllerPlugin(
                     Log.i(
                         TAG,
                         "Attached IMU hand=${hand ?: "single"} dev=${device.id} " +
-                            "name=${device.name} accel=$accelAttached",
+                            "name=${device.name} accel=$accelAttached " +
+                            "nintendoFrame=$isNintendoHidFrame",
                     )
                 }
             } catch (_: Throwable) {
@@ -124,6 +132,8 @@ class VrHardwareControllerPlugin(
             lastGyroTimestampNs = 0L
             lastGyroEmitNs = 0L
             hasAccelSample = false
+            isNintendoHidFrame = false
+            loggedFirstSample = false
             if (mgr != null) {
                 try {
                     mgr.unregisterListener(this)
@@ -153,10 +163,33 @@ class VrHardwareControllerPlugin(
             if (dtNs <= 0L) return
             val dtSec = (dtNs / 1_000_000_000.0).coerceIn(0.0, 0.05)
 
-            val gx = event.values.getOrNull(0) ?: 0f
-            val gy = event.values.getOrNull(1) ?: 0f
-            val gz = event.values.getOrNull(2) ?: 0f
+            val rawGx = event.values.getOrNull(0) ?: 0f
+            val rawGy = event.values.getOrNull(1) ?: 0f
+            val rawGz = event.values.getOrNull(2) ?: 0f
+            val sample = VrHidNintendoImuNormalizer.normalizeToVrFrame(
+                gx = rawGx,
+                gy = rawGy,
+                gz = rawGz,
+                ax = lastAx,
+                ay = lastAy,
+                az = lastAz,
+                isNintendoHid = isNintendoHidFrame,
+            )
+            val gx = sample.gx
+            val gy = sample.gy
+            val gz = sample.gz
             val moving = abs(gx) >= 0.015f || abs(gy) >= 0.015f || abs(gz) >= 0.015f
+
+            if (!loggedFirstSample && hasAccelSample) {
+                loggedFirstSample = true
+                Log.i(
+                    TAG,
+                    "First IMU sample hand=${hand ?: "single"} " +
+                        "rawAccel=(${"%.2f".format(lastAx)}, ${"%.2f".format(lastAy)}, ${"%.2f".format(lastAz)}) " +
+                        "vrAccel=(${"%.2f".format(sample.ax)}, ${"%.2f".format(sample.ay)}, ${"%.2f".format(sample.az)}) " +
+                        "vrGyro=(${"%.3f".format(gx)}, ${"%.3f".format(gy)}, ${"%.3f".format(gz)})",
+                )
+            }
 
             // Throttle to ~60 Hz when moving, or ~10 Hz gravity heartbeat when steady
             // so dual-hand accelerometer complementary fusion stays locked with zero drift.
@@ -176,9 +209,9 @@ class VrHardwareControllerPlugin(
                     "gx" to gx.toDouble(),
                     "gy" to gy.toDouble(),
                     "gz" to gz.toDouble(),
-                    "ax" to lastAx.toDouble(),
-                    "ay" to lastAy.toDouble(),
-                    "az" to lastAz.toDouble(),
+                    "ax" to sample.ax.toDouble(),
+                    "ay" to sample.ay.toDouble(),
+                    "az" to sample.az.toDouble(),
                     "hasAccel" to hasAccelSample,
                     "dt" to dtSec,
                 )
@@ -537,18 +570,17 @@ class VrHardwareControllerPlugin(
         }
 
         val keyCode = event.keyCode
-        if (keyCode == KeyEvent.KEYCODE_POWER ||
-            keyCode == KeyEvent.KEYCODE_HOME ||
-            keyCode == KeyEvent.KEYCODE_APP_SWITCH
-        ) {
-            return false
-        }
-
         val device = event.device
         val src = event.source
         val fromGamepad =
             (src and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
             (src and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+        if (keyCode == KeyEvent.KEYCODE_POWER ||
+            keyCode == KeyEvent.KEYCODE_APP_SWITCH ||
+            (keyCode == KeyEvent.KEYCODE_HOME && !fromGamepad)
+        ) {
+            return false
+        }
         val fromVrPark = VrParkInput.isRemote(device)
         val side = VrParkInput.sideMask(keyCode, src, fromVrPark)
         if (side != 0 && device != null) {
@@ -574,7 +606,11 @@ class VrHardwareControllerPlugin(
                 keyCode == KeyEvent.KEYCODE_DPAD_CENTER
             )
         val isControllerBackOrEnter =
-            fromGamepad && (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_ENTER)
+            fromGamepad && (
+                keyCode == KeyEvent.KEYCODE_BACK ||
+                keyCode == KeyEvent.KEYCODE_ENTER ||
+                keyCode == KeyEvent.KEYCODE_HOME
+            )
 
         val shouldCapture =
             isDedicatedGamepadKey ||
