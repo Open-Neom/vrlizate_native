@@ -10,6 +10,7 @@ import android.hardware.input.InputManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -56,11 +57,140 @@ class VrHardwareControllerPlugin(
     private var lastMouseX: Float? = null
     private var lastMouseY: Float? = null
 
-    private var activeGyroDeviceId: Int? = null
-    private var activeGyroHand: String? = null
-    private var activeGyroManager: SensorManager? = null
-    private var lastGyroTimestampNs: Long = 0L
-    private var lastGyroEmitNs: Long = 0L
+    private inner class ImuSlot(val hand: String?) : SensorEventListener {
+        var deviceId: Int? = null
+            private set
+        var deviceName: String? = null
+            private set
+        var vendorId: Int = 0
+            private set
+        var productId: Int = 0
+            private set
+        var hasAccelerometer: Boolean = false
+            private set
+        private var manager: SensorManager? = null
+        private var lastGyroTimestampNs: Long = 0L
+        private var lastGyroEmitNs: Long = 0L
+        private var lastAx: Float = 0f
+        private var lastAy: Float = 0f
+        private var lastAz: Float = 0f
+        private var hasAccelSample: Boolean = false
+
+        fun attach(device: InputDevice) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+            if (deviceId == device.id && manager != null) return
+            detach()
+            try {
+                val mgr = device.sensorManager
+                val gyro = mgr.getDefaultSensor(Sensor.TYPE_GYROSCOPE) ?: return
+                val accel = mgr.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+                lastGyroTimestampNs = 0L
+                lastGyroEmitNs = 0L
+                hasAccelSample = false
+                if (mgr.registerListener(this, gyro, SensorManager.SENSOR_DELAY_GAME)) {
+                    var accelAttached = false
+                    if (accel != null) {
+                        accelAttached = try {
+                            mgr.registerListener(this, accel, SensorManager.SENSOR_DELAY_GAME)
+                        } catch (_: Throwable) {
+                            false
+                        }
+                    }
+                    deviceId = device.id
+                    deviceName = device.name
+                    vendorId = device.vendorId
+                    productId = device.productId
+                    hasAccelerometer = accelAttached
+                    manager = mgr
+                    Log.i(
+                        TAG,
+                        "Attached IMU hand=${hand ?: "single"} dev=${device.id} " +
+                            "name=${device.name} accel=$accelAttached",
+                    )
+                }
+            } catch (_: Throwable) {
+                detach()
+            }
+        }
+
+        fun detach() {
+            val mgr = manager
+            manager = null
+            deviceId = null
+            deviceName = null
+            vendorId = 0
+            productId = 0
+            hasAccelerometer = false
+            lastGyroTimestampNs = 0L
+            lastGyroEmitNs = 0L
+            hasAccelSample = false
+            if (mgr != null) {
+                try {
+                    mgr.unregisterListener(this)
+                } catch (_: Throwable) {
+                    // Guards against the known Android 12 InputDeviceSensorManager CME bug.
+                }
+            }
+        }
+
+        override fun onSensorChanged(event: SensorEvent) {
+            if (!pointer.foreground || (!captureEnabled && !diagnosticCapture)) return
+            if (event.sensor.type == Sensor.TYPE_ACCELEROMETER) {
+                lastAx = event.values.getOrNull(0) ?: 0f
+                lastAy = event.values.getOrNull(1) ?: 0f
+                lastAz = event.values.getOrNull(2) ?: 0f
+                hasAccelSample = true
+                return
+            }
+            if (event.sensor.type != Sensor.TYPE_GYROSCOPE) return
+
+            val ts = event.timestamp
+            val prev = lastGyroTimestampNs
+            lastGyroTimestampNs = ts
+            if (prev == 0L) return
+
+            val dtNs = ts - prev
+            if (dtNs <= 0L) return
+            val dtSec = (dtNs / 1_000_000_000.0).coerceIn(0.0, 0.05)
+
+            val gx = event.values.getOrNull(0) ?: 0f
+            val gy = event.values.getOrNull(1) ?: 0f
+            val gz = event.values.getOrNull(2) ?: 0f
+            val moving = abs(gx) >= 0.015f || abs(gy) >= 0.015f || abs(gz) >= 0.015f
+
+            // Throttle to ~60 Hz when moving, or ~10 Hz gravity heartbeat when steady
+            // so dual-hand accelerometer complementary fusion stays locked with zero drift.
+            val minIntervalNs = if (moving) 14_000_000L else 100_000_000L
+            if (lastGyroEmitNs != 0L && ts - lastGyroEmitNs < minIntervalNs) return
+            if (!moving && !hasAccelSample && lastGyroEmitNs != 0L) return
+
+            lastGyroEmitNs = ts
+            emitOnMain(
+                hashMapOf<String, Any?>(
+                    "type" to "gyro",
+                    "deviceId" to deviceId,
+                    "deviceName" to deviceName,
+                    "vendorId" to vendorId,
+                    "productId" to productId,
+                    "hand" to hand,
+                    "gx" to gx.toDouble(),
+                    "gy" to gy.toDouble(),
+                    "gz" to gz.toDouble(),
+                    "ax" to lastAx.toDouble(),
+                    "ay" to lastAy.toDouble(),
+                    "az" to lastAz.toDouble(),
+                    "hasAccel" to hasAccelSample,
+                    "dt" to dtSec,
+                )
+            )
+        }
+
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+    }
+
+    private val leftImu = ImuSlot("left")
+    private val rightImu = ImuSlot("right")
+    private val singleImu = ImuSlot(null)
 
     private var leftSplitDeviceId: Int? = null
     private var rightSplitDeviceId: Int? = null
@@ -121,47 +251,6 @@ class VrHardwareControllerPlugin(
             "action" to if (pressed) "down" else "up", "repeatCount" to 0))
     }
 
-    private val gyroListener = object : SensorEventListener {
-        override fun onSensorChanged(event: SensorEvent) {
-            if (event.sensor.type != Sensor.TYPE_GYROSCOPE) return
-            if (!pointer.foreground || (!captureEnabled && !diagnosticCapture)) return
-            val ts = event.timestamp
-            val prev = lastGyroTimestampNs
-            lastGyroTimestampNs = ts
-            if (prev == 0L) return
-
-            val dtNs = ts - prev
-            if (dtNs <= 0L) return
-            val dtSec = (dtNs / 1_000_000_000.0).coerceIn(0.0, 0.05)
-
-            // Throttle to ~60 Hz so we never flood the Flutter platform channel.
-            if (ts - lastGyroEmitNs < 14_000_000L) return
-
-            val gx = event.values.getOrNull(0) ?: 0f
-            val gy = event.values.getOrNull(1) ?: 0f
-            val gz = event.values.getOrNull(2) ?: 0f
-            if (abs(gx) < 0.015f && abs(gy) < 0.015f && abs(gz) < 0.015f) return
-
-            lastGyroEmitNs = ts
-            val devId = activeGyroDeviceId
-            val devName = devId?.let { InputDevice.getDevice(it)?.name }
-            emitOnMain(
-                hashMapOf<String, Any?>(
-                    "type" to "gyro",
-                    "deviceId" to devId,
-                    "deviceName" to devName,
-                    "hand" to activeGyroHand,
-                    "gx" to gx.toDouble(),
-                    "gy" to gy.toDouble(),
-                    "gz" to gz.toDouble(),
-                    "dt" to dtSec,
-                )
-            )
-        }
-
-        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
-    }
-
     init {
         eventChannel.setStreamHandler(this)
         controlChannel.setMethodCallHandler(this)
@@ -209,9 +298,9 @@ class VrHardwareControllerPlugin(
     }
 
     override fun onInputDeviceRemoved(deviceId: Int) {
-        if (activeGyroDeviceId == deviceId) {
-            detachGyro()
-        }
+        if (leftImu.deviceId == deviceId) leftImu.detach()
+        if (rightImu.deviceId == deviceId) rightImu.detach()
+        if (singleImu.deviceId == deviceId) singleImu.detach()
         scanAndPublishPrimaryDevice()
     }
 
@@ -269,14 +358,16 @@ class VrHardwareControllerPlugin(
                 prevHatX = hx
                 prevHatY = hy
                 prevLTrigger = lt
-                if (device != null && activeGyroDeviceId == null) {
-                    attachGyroIfAvailable(device, hand = "left")
+                if (device != null && leftImu.deviceId == null && hasDeviceGyroscope(device)) {
+                    leftImu.attach(device)
                 }
                 activeSink.success(
                     hashMapOf<String, Any?>(
                         "type" to "motion",
                         "deviceId" to device?.id,
                         "deviceName" to device?.name,
+                        "vendorId" to device?.vendorId,
+                        "productId" to device?.productId,
                         "hand" to "left",
                         "axisX" to x.toDouble(),
                         "axisY" to y.toDouble(),
@@ -306,14 +397,16 @@ class VrHardwareControllerPlugin(
                 prevRightX = rx
                 prevRightY = ry
                 prevRTrigger = effRt
-                if (device != null && activeGyroDeviceId != device.id) {
-                    attachGyroIfAvailable(device, hand = "right")
+                if (device != null && rightImu.deviceId == null && hasDeviceGyroscope(device)) {
+                    rightImu.attach(device)
                 }
                 activeSink.success(
                     hashMapOf<String, Any?>(
                         "type" to "motion",
                         "deviceId" to device?.id,
                         "deviceName" to device?.name,
+                        "vendorId" to device?.vendorId,
+                        "productId" to device?.productId,
                         "hand" to "right",
                         "axisX" to prevAxisX.toDouble(),
                         "axisY" to prevAxisY.toDouble(),
@@ -359,8 +452,10 @@ class VrHardwareControllerPlugin(
             prevLTrigger = lt
             prevRTrigger = rt
 
-            if (device != null && activeGyroDeviceId != device.id) {
-                attachGyroIfAvailable(device)
+            if (device != null && singleImu.deviceId != device.id && hasDeviceGyroscope(device)) {
+                leftImu.detach()
+                rightImu.detach()
+                singleImu.attach(device)
             }
 
             activeSink.success(
@@ -368,6 +463,8 @@ class VrHardwareControllerPlugin(
                     "type" to "motion",
                     "deviceId" to device?.id,
                     "deviceName" to device?.name,
+                    "vendorId" to device?.vendorId,
+                    "productId" to device?.productId,
                     "axisX" to ax.toDouble(),
                     "axisY" to ay.toDouble(),
                     "rightX" to rightX.toDouble(),
@@ -469,7 +566,7 @@ class VrHardwareControllerPlugin(
 
         val isDedicatedGamepadKey = KeyEvent.isGamepadButton(keyCode)
         val isControllerDpad =
-            fromGamepad && (
+            (fromGamepad || controllerDevice) && (
                 keyCode == KeyEvent.KEYCODE_DPAD_UP ||
                 keyCode == KeyEvent.KEYCODE_DPAD_DOWN ||
                 keyCode == KeyEvent.KEYCODE_DPAD_LEFT ||
@@ -496,6 +593,8 @@ class VrHardwareControllerPlugin(
                 "hasMouseSource" to (fromVrPark && device != null && VrParkInput.isMouse(device.sources)),
                 "deviceId" to device?.id,
                 "deviceName" to device?.name,
+                "vendorId" to device?.vendorId,
+                "productId" to device?.productId,
                 "hand" to resolveSplitHand(device),
                 "keyCode" to logicalCode,
                 "keyLabel" to KeyEvent.keyCodeToString(keyCode),
@@ -525,18 +624,35 @@ class VrHardwareControllerPlugin(
         var bestLeftScore = 0
         var bestRight: InputDevice? = null
         var bestRightScore = 0
+        var bestLeftImu: InputDevice? = null
+        var bestRightImu: InputDevice? = null
+        var bestSingleImu: InputDevice? = null
 
         for (id in ids) {
             val dev = InputDevice.getDevice(id) ?: continue
             if (dev.isVirtual) continue
-            val score = scoreControllerCandidate(dev)
-            if (score <= 0) continue
+            if (Build.VERSION.SDK_INT >= 29 && !dev.isExternal) continue
 
             val hand = VrSplitControllerMatcher.inferHand(
                 name = dev.name,
                 vendorId = dev.vendorId,
                 productId = dev.productId,
             )
+            // On Android 12–17 (hid-nintendo), Joy-Con / LinYuvo KS31 expose their
+            // 6-axis Gyro + Accelerometer on a separate SENSOR-only sibling InputDevice
+            // (e.g. "Nintendo Switch Right Joy-Con IMU") with no GAMEPAD/JOYSTICK class.
+            if (hasDeviceGyroscope(dev)) {
+                val isDedicatedImu = VrSplitControllerMatcher.isImuCompanionDevice(dev.name)
+                when (hand) {
+                    "left" -> if (bestLeftImu == null || isDedicatedImu) bestLeftImu = dev
+                    "right" -> if (bestRightImu == null || isDedicatedImu) bestRightImu = dev
+                    else -> if (bestSingleImu == null || isDedicatedImu) bestSingleImu = dev
+                }
+            }
+
+            val score = scoreControllerCandidate(dev)
+            if (score <= 0) continue
+
             if (hand == "left" && score > bestLeftScore) {
                 bestLeftScore = score
                 bestLeft = dev
@@ -555,30 +671,58 @@ class VrHardwareControllerPlugin(
         rightSplitDeviceId = bestRight?.id
 
         // Dual-hand split pair (e.g. LinYuvo KS31 / KS42 / KS52 or Joy-Con L + R):
-        // fuse both halves into a unified standing VR pair, preferring the Right
-        // hand's gyroscope as the primary 3DoF laser pointer.
+        // fuse both halves into a unified standing VR pair and attach BOTH 6-axis IMUs.
         val hasSplitPair = bestLeft != null && bestRight != null
         val singleVerifiedSplit = (bestLeft ?: bestRight)?.let {
-            VrSplitControllerMatcher.matchVerifiedProfileId(it.name) != null
+            VrSplitControllerMatcher.matchVerifiedProfileId(
+                name = it.name,
+                vendorId = it.vendorId,
+                productId = it.productId,
+            ) != null
         } == true
 
         if (hasSplitPair || singleVerifiedSplit) {
             val primary = bestRight ?: bestLeft!!
             val verifiedId = VrSplitControllerMatcher.matchVerifiedProfileId(
-                bestLeft?.name,
-                bestRight?.name,
+                name = bestLeft?.name,
+                secondaryName = bestRight?.name,
+                vendorId = primary.vendorId,
+                productId = primary.productId,
             )
-            val rightGyro = bestRight != null && hasDeviceGyroscope(bestRight)
-            val leftGyro = bestLeft != null && hasDeviceGyroscope(bestLeft)
+            val leftImuTarget = bestLeftImu ?: bestLeft?.takeIf { hasDeviceGyroscope(it) }
+            val rightImuTarget = bestRightImu ?: bestRight?.takeIf { hasDeviceGyroscope(it) }
+            val leftGyro = leftImuTarget != null
+            val rightGyro = rightImuTarget != null
             val hasGyro = rightGyro || leftGyro
-            val gyroTarget = if (rightGyro) bestRight else if (leftGyro) bestLeft else null
-            if (gyroTarget != null && pointer.foreground && sink != null && (captureEnabled || diagnosticCapture)) {
-                val gyroHand = if (rightGyro) "right" else "left"
-                pointer.activeDevice = gyroTarget.id
-                attachGyroIfAvailable(gyroTarget, hand = gyroHand)
+            val hasDualImu = leftGyro && rightGyro
+            val hasAccel =
+                (leftImuTarget != null && hasDeviceAccelerometer(leftImuTarget)) ||
+                (rightImuTarget != null && hasDeviceAccelerometer(rightImuTarget))
+
+            if (pointer.foreground && sink != null && (captureEnabled || diagnosticCapture)) {
+                singleImu.detach()
+                if (leftImuTarget != null) {
+                    leftImu.attach(leftImuTarget)
+                } else {
+                    leftImu.detach()
+                }
+                if (rightImuTarget != null) {
+                    rightImu.attach(rightImuTarget)
+                    pointer.activeDevice = primary.id
+                } else {
+                    rightImu.detach()
+                    if (leftImuTarget != null) pointer.activeDevice = primary.id
+                }
             } else {
                 detachGyro()
             }
+
+            Log.i(
+                TAG,
+                "Split pair detected: profile=$verifiedId " +
+                    "left=${bestLeft?.name}(${bestLeft?.id}) right=${bestRight?.name}(${bestRight?.id}) " +
+                    "leftImu=${leftImuTarget?.id} rightImu=${rightImuTarget?.id} accel=$hasAccel",
+            )
 
             val hasLeftStick = bestLeft != null &&
                 hasAxis(bestLeft, MotionEvent.AXIS_X) && hasAxis(bestLeft, MotionEvent.AXIS_Y)
@@ -614,6 +758,10 @@ class VrHardwareControllerPlugin(
                     "rightHandConnected" to (bestRight != null),
                     "leftDeviceName" to bestLeft?.name,
                     "rightDeviceName" to bestRight?.name,
+                    "leftImuConnected" to leftGyro,
+                    "rightImuConnected" to rightGyro,
+                    "hasDualImu" to hasDualImu,
+                    "hasAccelerometer" to hasAccel,
                     "hasLeftStick" to hasLeftStick,
                     "hasRightStick" to hasRightStick,
                     "hasDpadHat" to hasHat,
@@ -633,10 +781,18 @@ class VrHardwareControllerPlugin(
             return
         }
 
-        val hasGyro = hasDeviceGyroscope(bestDevice)
-        if (hasGyro && pointer.foreground && sink != null && (captureEnabled || diagnosticCapture)) {
+        val singleImuTarget =
+            bestDevice.takeIf { hasDeviceGyroscope(it) }
+                ?: bestSingleImu?.takeIf {
+                    it.vendorId == bestDevice.vendorId && it.productId == bestDevice.productId
+                }
+        val hasGyro = singleImuTarget != null
+        val hasAccel = singleImuTarget != null && hasDeviceAccelerometer(singleImuTarget)
+        if (singleImuTarget != null && pointer.foreground && sink != null && (captureEnabled || diagnosticCapture)) {
+            leftImu.detach()
+            rightImu.detach()
             pointer.activeDevice = bestDevice.id
-            attachGyroIfAvailable(bestDevice)
+            singleImu.attach(singleImuTarget)
         } else {
             detachGyro()
         }
@@ -660,7 +816,11 @@ class VrHardwareControllerPlugin(
         } else {
             false
         }
-        val verifiedId = VrSplitControllerMatcher.matchVerifiedProfileId(bestDevice.name)
+        val verifiedId = VrSplitControllerMatcher.matchVerifiedProfileId(
+            name = bestDevice.name,
+            vendorId = bestDevice.vendorId,
+            productId = bestDevice.productId,
+        )
 
         emitOnMain(
             hashMapOf<String, Any?>(
@@ -674,6 +834,10 @@ class VrHardwareControllerPlugin(
                 "isSplitPair" to false,
                 "leftHandConnected" to false,
                 "rightHandConnected" to false,
+                "leftImuConnected" to false,
+                "rightImuConnected" to false,
+                "hasDualImu" to false,
+                "hasAccelerometer" to hasAccel,
                 "hasLeftStick" to hasLeft,
                 "hasRightStick" to hasRight,
                 "hasDpadHat" to hasHat,
@@ -724,39 +888,23 @@ class VrHardwareControllerPlugin(
         }
     }
 
-    private fun attachGyroIfAvailable(device: InputDevice, hand: String? = null) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
-        if (activeGyroDeviceId == device.id) return
-        detachGyro()
-        try {
-            val mgr = device.sensorManager
-            val gyro = mgr.getDefaultSensor(Sensor.TYPE_GYROSCOPE) ?: return
-            lastGyroTimestampNs = 0L
-            lastGyroEmitNs = 0L
-            if (mgr.registerListener(gyroListener, gyro, SensorManager.SENSOR_DELAY_GAME)) {
-                activeGyroDeviceId = device.id
-                activeGyroHand = hand
-                activeGyroManager = mgr
-            }
+    private fun hasDeviceAccelerometer(device: InputDevice): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
+        return try {
+            device.sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) != null
         } catch (_: Throwable) {
-            detachGyro()
+            false
         }
     }
 
     private fun detachGyro() {
-        val mgr = activeGyroManager
-        activeGyroManager = null
-        activeGyroDeviceId = null
-        activeGyroHand = null
-        lastGyroTimestampNs = 0L
-        lastGyroEmitNs = 0L
-        if (mgr != null) {
-            try {
-                mgr.unregisterListener(gyroListener)
-            } catch (_: Throwable) {
-                // Guards against the known Android 12 InputDeviceSensorManager CME bug.
-            }
-        }
+        leftImu.detach()
+        rightImu.detach()
+        singleImu.detach()
+    }
+
+    companion object {
+        private const val TAG = "VrHardwareController"
     }
 
     private fun emitOnMain(payload: Map<String, Any?>) {
