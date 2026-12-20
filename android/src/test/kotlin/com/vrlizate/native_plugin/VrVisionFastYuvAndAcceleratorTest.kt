@@ -7,6 +7,15 @@ import org.junit.Test
 
 class VrVisionFastYuvAndAcceleratorTest {
     @Test
+    fun onlyTimeoutsIsolatedToGpuHandsTriggerCpuRecovery() {
+        assertTrue(VrHandAcceleratorPolicy.retryOnCpu("gpu", true, false, false))
+        assertFalse(VrHandAcceleratorPolicy.retryOnCpu("gpu", true, true, false))
+        assertFalse(VrHandAcceleratorPolicy.retryOnCpu("gpu", true, false, true))
+        assertFalse(VrHandAcceleratorPolicy.retryOnCpu("gpu", false, false, false))
+        assertFalse(VrHandAcceleratorPolicy.retryOnCpu("cpu", true, false, false))
+    }
+
+    @Test
     fun lutMatchesRotationsAndConvertsNeutralGreyCleanly() {
         val w = 8
         val h = 4

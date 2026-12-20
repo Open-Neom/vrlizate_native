@@ -279,10 +279,8 @@ class VrVisionInferencePlugin(context: Context, messenger: BinaryMessenger) : Me
             // Keep the global slot until ML Kit actually completes. Its Task
             // is not a cancellable Future; accepting more frames would queue
             // native inference and retain arbitrarily many image buffers.
-            submit {
-                resetWhenIdle = true
-                if (activeOnWorker == null) closeDetectors()
-            }
+            // finish() owns cleanup after all tasks drain. A queued second reset
+            // can otherwise tear down the detector of the following frame.
         }.also { main.postDelayed(it, TIMEOUT_MS) }
         if (!submit { begin(request) }) {
             pending.compareAndSet(request, null)
@@ -986,7 +984,17 @@ class VrVisionInferencePlugin(context: Context, messenger: BinaryMessenger) : Me
         if (activeOnWorker === request) activeOnWorker = null
         pending.compareAndSet(request, null)
         request.timeout?.let { main.removeCallbacks(it) }
-        if (resetWhenIdle || !isCurrent(request) || request.timedOut.get()) closeDetectors()
+        val timedOut = request.timedOut.get()
+        if (timedOut && isCurrent(request) && VrHandAcceleratorPolicy.retryOnCpu(
+                handDelegateMode, request.frame.detectHands,
+                request.frame.detectPose, request.frame.detectMarker,
+            )) {
+            // Repeated GPU initialization can exceed the deadline on busy mobile
+            // GPUs. Discard the late result and let the next fresh frame use CPU.
+            handGpuFallbackApplied = true
+            android.util.Log.w("VrVisionInference", "GPU hand timeout; next frame uses CPU")
+        }
+        if (resetWhenIdle || !isCurrent(request) || timedOut) closeDetectors()
         reply(request, payload)
     }
 
@@ -1350,6 +1358,10 @@ internal data class VrHandAcceleratorProfile(
 )
 
 internal object VrHandAcceleratorPolicy {
+    // A mixed request may be waiting on ML Kit, not the hand delegate.
+    fun retryOnCpu(delegate: String, hands: Boolean, pose: Boolean, marker: Boolean): Boolean =
+        delegate == "gpu" && hands && !pose && !marker
+
     private val FLAGSHIP_SNAPDRAGON_PREFIXES = listOf("SM8750", "SM8650", "SM8550", "SM8475", "SM8450")
 
     fun resolvePolicy(

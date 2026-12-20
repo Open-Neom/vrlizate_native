@@ -72,8 +72,7 @@ class VrHardwareControllerPlugin(
         var hasAccelerometer: Boolean = false
             private set
         private var manager: SensorManager? = null
-        private var lastGyroTimestampNs: Long = 0L
-        private var lastGyroEmitNs: Long = 0L
+        private val gyroBatcher = VrGyroBatcher()
         private var lastAx: Float = 0f
         private var lastAy: Float = 0f
         private var lastAz: Float = 0f
@@ -89,8 +88,6 @@ class VrHardwareControllerPlugin(
                 val mgr = device.sensorManager
                 val gyro = mgr.getDefaultSensor(Sensor.TYPE_GYROSCOPE) ?: return
                 val accel = mgr.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
-                lastGyroTimestampNs = 0L
-                lastGyroEmitNs = 0L
                 hasAccelSample = false
                 loggedFirstSample = false
                 isNintendoHidFrame = VrHidNintendoImuNormalizer.isNintendoHidImu(
@@ -132,8 +129,10 @@ class VrHardwareControllerPlugin(
             vendorId = 0
             productId = 0
             hasAccelerometer = false
-            lastGyroTimestampNs = 0L
-            lastGyroEmitNs = 0L
+            gyroBatcher.reset()
+            lastAx = 0f
+            lastAy = 0f
+            lastAz = 0f
             hasAccelSample = false
             isNintendoHidFrame = false
             loggedFirstSample = false
@@ -147,7 +146,7 @@ class VrHardwareControllerPlugin(
         }
 
         override fun onSensorChanged(event: SensorEvent) {
-            if (!pointer.foreground || (!captureEnabled && !diagnosticCapture)) return
+            if (manager == null || !pointer.foreground || (!captureEnabled && !diagnosticCapture)) return
             if (event.sensor.type == Sensor.TYPE_ACCELEROMETER) {
                 lastAx = event.values.getOrNull(0) ?: 0f
                 lastAy = event.values.getOrNull(1) ?: 0f
@@ -156,15 +155,6 @@ class VrHardwareControllerPlugin(
                 return
             }
             if (event.sensor.type != Sensor.TYPE_GYROSCOPE) return
-
-            val ts = event.timestamp
-            val prev = lastGyroTimestampNs
-            lastGyroTimestampNs = ts
-            if (prev == 0L) return
-
-            val dtNs = ts - prev
-            if (dtNs <= 0L) return
-            val dtSec = (dtNs / 1_000_000_000.0).coerceIn(0.0, 0.05)
 
             val rawGx = event.values.getOrNull(0) ?: 0f
             val rawGy = event.values.getOrNull(1) ?: 0f
@@ -181,7 +171,9 @@ class VrHardwareControllerPlugin(
             val gx = sample.gx
             val gy = sample.gy
             val gz = sample.gz
-            val moving = abs(gx) >= 0.015f || abs(gy) >= 0.015f || abs(gz) >= 0.015f
+            val batch = gyroBatcher.add(
+                event.timestamp, gx, gy, gz, heartbeat = hand != null || hasAccelSample,
+            ) ?: return
 
             if (!loggedFirstSample && hasAccelSample) {
                 loggedFirstSample = true
@@ -194,13 +186,6 @@ class VrHardwareControllerPlugin(
                 )
             }
 
-            // Throttle to ~60 Hz when moving, or ~10 Hz gravity heartbeat when steady
-            // so dual-hand accelerometer complementary fusion stays locked with zero drift.
-            val minIntervalNs = if (moving) 14_000_000L else 100_000_000L
-            if (lastGyroEmitNs != 0L && ts - lastGyroEmitNs < minIntervalNs) return
-            if (!moving && !hasAccelSample && lastGyroEmitNs != 0L) return
-
-            lastGyroEmitNs = ts
             emitOnMain(
                 hashMapOf<String, Any?>(
                     "type" to "gyro",
@@ -209,14 +194,14 @@ class VrHardwareControllerPlugin(
                     "vendorId" to vendorId,
                     "productId" to productId,
                     "hand" to hand,
-                    "gx" to gx.toDouble(),
-                    "gy" to gy.toDouble(),
-                    "gz" to gz.toDouble(),
+                    "gx" to batch.gx,
+                    "gy" to batch.gy,
+                    "gz" to batch.gz,
                     "ax" to sample.ax.toDouble(),
                     "ay" to sample.ay.toDouble(),
                     "az" to sample.az.toDouble(),
                     "hasAccel" to hasAccelSample,
-                    "dt" to dtSec,
+                    "dt" to batch.dtSeconds,
                 )
             )
         }
