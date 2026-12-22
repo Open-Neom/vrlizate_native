@@ -19,6 +19,8 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PerformanceHintManager
+import android.os.Process
 import android.speech.RecognitionSupport
 import android.speech.RecognitionSupportCallback
 import android.speech.RecognizerIntent
@@ -45,6 +47,7 @@ class VrDeviceCapabilitiesPlugin(
     messenger: BinaryMessenger,
 ) : MethodChannel.MethodCallHandler {
     private val channel = MethodChannel(messenger, "vrlizate/device_capabilities")
+    private var performanceHintSession: PerformanceHintManager.Session? = null
 
     init {
         channel.setMethodCallHandler(this)
@@ -58,6 +61,14 @@ class VrDeviceCapabilitiesPlugin(
             "applyOrientationPolicy" -> {
                 val automatic = call.argument<Boolean>("automatic") ?: false
                 result.success(applyOrientationPolicy(automatic))
+            }
+            "setPerformanceHintTarget" -> {
+                val targetDurationNs = (call.argument<Number>("targetDurationNanos")?.toLong()) ?: 0L
+                result.success(setPerformanceHintTarget(targetDurationNs))
+            }
+            "reportPerformanceHintWork" -> {
+                val actualDurationNs = (call.argument<Number>("actualDurationNanos")?.toLong()) ?: 0L
+                result.success(reportPerformanceHintWork(actualDurationNs))
             }
             else -> result.notImplemented()
         }
@@ -263,7 +274,15 @@ class VrDeviceCapabilitiesPlugin(
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val pm = activity.applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
-                if (pm != null) out["thermalStatus"] = pm.currentThermalStatus
+                if (pm != null) {
+                    out["thermalStatus"] = pm.currentThermalStatus
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        val headroom = pm.getThermalHeadroom(10)
+                        if (headroom.isFinite() && headroom >= 0f) {
+                            out["thermalHeadroom"] = headroom.toDouble()
+                        }
+                    }
+                }
             }
         } catch (_: Exception) {}
         out.putAll(readDisplayPostureEnvironment())
@@ -448,7 +467,56 @@ class VrDeviceCapabilitiesPlugin(
         )
     }
 
+    private fun setPerformanceHintTarget(targetDurationNanos: Long): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
+        try {
+            if (targetDurationNanos <= 0L) {
+                closePerformanceHintSession()
+                return true
+            }
+            val existing = performanceHintSession
+            if (existing != null) {
+                existing.updateTargetWorkDuration(targetDurationNanos)
+                return true
+            }
+            val manager = activity.applicationContext
+                .getSystemService(Context.PERFORMANCE_HINT_SERVICE) as? PerformanceHintManager
+                ?: return false
+            val session = manager.createHintSession(
+                intArrayOf(Process.myTid()),
+                targetDurationNanos,
+            ) ?: return false
+            performanceHintSession = session
+            return true
+        } catch (_: Exception) {
+            return false
+        }
+    }
+
+    private fun reportPerformanceHintWork(actualDurationNanos: Long): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || actualDurationNanos <= 0L) {
+            return false
+        }
+        val session = performanceHintSession ?: return false
+        return try {
+            session.reportActualWorkDuration(actualDurationNanos)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun closePerformanceHintSession() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                performanceHintSession?.close()
+            } catch (_: Exception) {}
+        }
+        performanceHintSession = null
+    }
+
     fun dispose() {
+        closePerformanceHintSession()
         channel.setMethodCallHandler(null)
     }
 

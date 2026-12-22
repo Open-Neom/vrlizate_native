@@ -1,3 +1,9 @@
+## Unreleased (Android ADPF) - 2026-12-22
+
+- Add native **Android ADPF** support to `VrDeviceCapabilitiesPlugin.kt`:
+  - `PowerManager.getThermalHeadroom(10)` predictive thermal headroom queries (API 30+) for smooth adaptive quality governance without binary throttling stalls.
+  - `PerformanceHintManager` hint session lifecycle and actual-duration reporting (API 31+) to stabilize UI/Raster scheduling at 60–120 Hz.
+
 ## 1.0.0
 
 - Extracted official native Android (Kotlin) and iOS (Swift) plugin bridges for VRlizate SDK:

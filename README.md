@@ -14,7 +14,7 @@ Plugin nativo oficial **Android (Kotlin) + iOS (Swift)** del **VRlizate SDK** (`
 - **Visión de manos 21-pt, cuerpo y QR (Android + iOS):** MediaPipe `HandLandmarker` + ML Kit en Android (`VrVisionInferencePlugin.kt`) y Apple `Vision` nativo en iOS (`VrVisionInferencePlugin.swift`).
 - **Mandos físicos Plug & Play (Android):** `VrHardwareControllerPlugin.kt` + `VrSplitControllerMatcher.kt` fusionan automáticamente pares de 2 manos (**LinYuvo KS31 / KS42 / KS52 / KS53**, Nintendo Switch Joy-Con L+R), gamepads con giroscopio 6 ejes (DualSense/DualShock/Switch Pro) y mini controles VR-PARK.
 - **Giroscopio de cabeza corregido 60–120 Hz (iOS):** `VrHeadMotionPlugin.swift` ejecuta una sesión CoreMotion independiente sin colisionar con `sensors_plus`.
-- **Utilidades nativas de plataforma:** `VrDeviceCapabilitiesPlugin.kt` (tasa de refresco, banda Wi-Fi 5 GHz, estado térmico), `VrUltrasonicSonarPlugin.kt` (sonar acústico experimental), `VrSafDescriptorPlugin.kt` (`content://` → `fd:` sin copiar archivos) y canales `vrlizate/system_settings` + `vrlizate/share_intent`.
+- **Utilidades nativas de plataforma y Android ADPF:** `VrDeviceCapabilitiesPlugin.kt` (tasa de refresco, banda Wi-Fi 5 GHz, estado térmico, **Android ADPF** `PowerManager.getThermalHeadroom(10)` en API 30+ y sesiones `PerformanceHintManager` en API 31+), `VrUltrasonicSonarPlugin.kt` (sonar acústico experimental), `VrSafDescriptorPlugin.kt` (`content://` → `fd:` sin copiar archivos) y canales `vrlizate/system_settings` + `vrlizate/share_intent`.
 
 ---
 
@@ -91,7 +91,7 @@ shares.onSharedPayload.listen((payload) {
 | `vrlizate/vision_inference` | MediaPipe + ML Kit | Apple Vision | `vrlizate_mudras`, `vrlizate_tracking` |
 | `vrlizate/hardware_controller` (+ `/events`) | LinYuvo / HID / VR-PARK | — | `vrlizate_joystick` |
 | `vrlizate/head_motion` (+ `/gyroscope`) | — | CoreMotion 60–120 Hz | `vrlizate` |
-| `vrlizate/device_capabilities` | Sí | — | `vrlizate_tracking`, `vrlizate_ble` |
+| `vrlizate/device_capabilities` | Sí (+ ADPF API 30/31+) | — | `vrlizate_tracking`, `vrlizate_scene`, `vrlizate_ble` |
 | `vrlizate/ultrasonic_sonar` | Experimental | — | `vrlizate_tracking` |
 | `vrlizate/saf_fd` | Android SAF | — | `vrlizate_apps` |
 | `vrlizate/system_settings` & `share_intent` | Sí | Notificaciones | App host / `vrlizate_cinema` |
